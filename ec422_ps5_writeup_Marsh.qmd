@@ -1,10 +1,17 @@
 ---
-title: "ec422_ps5_Marsh"
-format: html
-editor: visual
+title: "Problem Set 5"
+author: "Samuel Marsh"
+date: today
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
 ---
 
-## Github Repo:
+## Github Repo: <https://github.com/SamPMarsh/EC422_PS5_MARSHSAM.git>
 
 ## Part 1 - Set up RStudtio Proj and load some libraries
 
@@ -56,6 +63,8 @@ saveRDS(target_means, "results/target_means.rds")
 
 train; validation: 0.002531646 -0.005000000
 
+both are close to zero, so unemployment has no long-run trend. The positive training mean means the rate ended the 1970s about 0.6 points higher than it started. The negative validation mean means it ended the 1980s about 0.6 points lower.
+
 ### 2.2 - **Choose Lambda on a Validation Sample**
 
 ```{r}
@@ -80,8 +89,6 @@ ggplot(validation, aes(lambda, rmse, color = method)) +
 lam_lasso <- grid[which.min(validation$rmse[validation$method == "Lasso"])]
 lam_ridge <- grid[which.min(validation$rmse[validation$method == "Ridge"])]
 c(lasso = lam_lasso, ridge = lam_ridge)
-
-validation |> group_by(method) |> slice_min(rmse) |> kable(digits = 4)
 ```
 
 The lasso model chooses .0.01263848 and ridge 0.28683168.
@@ -364,3 +371,137 @@ Adding yesterday's temp helps the models a little bit but by different amounts. 
 ### 4.1 - The Data
 
 #### 4.1a - Setting up FRED
+
+```{r}
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
+
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+```
+
+### 4.2 - Horse Race at horizon h
+
+```{r}
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,                    # term spread
+           dunemp = UNRATE - lag(UNRATE, 3),       # 3-month change in unemployment
+           rec_h = lead(USREC, h)) |>              # recession h months later
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]                        # outcomes known by month o
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]))
+  }
+  out
+}
+
+set.seed(422)
+rec_fc_3 <- rec_race(3)
+set.seed(422)
+rec_fc_12 <- rec_race(12)
+saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+saveRDS(rec_fc_12, "results/rec_fc_12.rds")
+```
+
+### 4.3 - Brier Scores and AUC
+
+```{r}
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(rec_fc_3)
+score(rec_fc_12)
+```
+
+#### 4.3a - REport Results in tables, which works better?
+
+- At h = 3, the unemployment change is the best predictor. Its logit has the lowest Brier score (0.0819) and the highest AUC (0.884). The term-spread logit is worse than the benchmark (Brier 0.0982 vs. 0.0965), and its AUC of 0.55 is barely better than a coin flip.
+
+- At h = 12, the ranking flips. The term spread is best (Brier 0.0843, AUC 0.815), while the unemployment-change logit is now worse than the benchmark (0.0938 vs. 0.0924).
+
+- Neither single predictor beats the benchmark’s Brier score at both horizons. (The logit that uses both predictors does beat the benchmark at both horizons, though it isn’t the best at either.)
+
+#### 4.3b - Random Forest vs. Logits
+
+```{r}
+rec_raw |>
+  filter(date >= as.Date("1954-01-01"), date <= as.Date("2024-12-01")) |>
+  summarise(recession_months = sum(USREC),
+            recession_starts = sum(USREC == 1 & lag(USREC, default = 0) == 0))
+```
+
+The random forest is never the best model. At h = 3 its Brier score (0.0914) is worse than both the unemployment logit and the two-predictor logit, even though its AUC is similar to the two-predictor logit’s. At h = 12 its Brier score (0.0944) is worse than the no-predictor benchmark.
+
+### 4.4 - Closer Look at the Short Horizon
+
+#### 4.4a - Plot the h=3 forecasts
+
+```{r}
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+```
+
+The forecast mostly rises once a recession is already under way, rather than warning ahead of time. In the months right before each recession, the probability sits around 10–20%, barely above its normal level. In the first month of each recession it is still only 0.10–0.19. It first rises above 25% several months after the recession has begun. \
+For a policymaker who wants to prevent recessions, this forecast wouldn't be the most helpful. It would be great at recognizing a recession, but not for an early warning. I think that monetary and fiscal policy changes take months to affect the economy, so by the time this alarm goes off it's too late and reactionary. Still a valuable tool but not suitable for recession prevention.\
+
+#### 4.4b - ROC Curve and Calibration
+
+```{r}
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+
+```
+
+Forecasts are fairly calibrated. Between 0 and .1 the forecasts are too high, .1 and .2 are okay, .2 and .4 are too low, and .4 to 1 the forecasts are too high.
+
+#### 4.4c - 25% decision rule
+
+```{r}
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+```
+
+- True positive rate = 0.491. In the months that turned out to be recession months three months later, the forecast was above 25% about 49% of the time. So the manufacturer would have cut production ahead of only about half of the recession months. For the other half it would be caught with too much output and inventory.
+
+- False positive rate = 0.058. In the months that turned out not to be recession months, the forecast was above 25% about 5.8% of the time. So false alarms are rare: the manufacturer would only occasionally cut production unnecessarily and give up sales.
+
+## Reflection
+
+Machine learning earned its keep in a couple of places: the lasso clearly beat the AR(1) for unemployment, and boosting had the lowest error for peak electricity demand. But I was surprised how often the simple model held its own. The AR(1) matched the lasso for housing starts, a quadratic regression beat boosting once I added yesterday's temperature, and plain logits beat the random forest at forecasting recessions. The trees also couldn't predict the record heat-wave days, which is exactly when a grid operator needs the forecast most. My takeaway is that ML is worth the extra effort when there are lots of predictors, plenty of examples of the thing you're forecasting, and no need to predict beyond what's happened before; otherwise, a well-built simple model with good features is hard to beat.
