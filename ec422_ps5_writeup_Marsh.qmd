@@ -212,3 +212,155 @@ penalized_race("HOUST")
 target RMSE_AR RMSE_ridge RMSE_lasso <chr> <dbl> <dbl> <dbl> 1 UNRATE 0.152 0.144 0.136
 
 target RMSE_AR RMSE_ridge RMSE_lasso <chr> <dbl> <dbl> <dbl> 1 HOUST 0.0765 0.102 0.0761
+
+For unemployment both penalized methods beat the AR(1), and ridge lands between the AR(1) and the lasso. For housing starts the picture flips: the lasso (RMSE 0.0761) is about as good as the AR(1) (0.0765), while ridge does much worse (0.1019, about 33% higher RMSE).
+
+The reason is that log housing starts is a sparse problem. One predictor, this month’s level, does almost all the work: the AR(1) parameter is 0.926, close to a random walk. A good forecast needs a parameter close to 1 on that one predictor (or on a few series nearly identical to it).
+
+- Ridge penalizes the squared size of every parameter, so it never sets any parameter to zero and shrinks big parameters hardest. At the λ chosen on the validation sample it pulls the parameter on this month’s HOUST down to about 0.11 and spreads the remaining weight thinly over all 121 predictors. Even adding up all ten housing-level series (starts and permits) gives a total weight of only about 0.68. The forecast therefore reverts much too quickly toward the mean, which is a big bias for a series this persistent.
+
+- The lasso penalizes absolute values, so it can set most parameters exactly to zero and keep a few large ones. It keeps only 8 predictors, mostly HOUST and total permits (0.31 + 0.41, which are nearly the same series). Together they get close to a unit-root forecast.
+
+- The AR(1) isn’t penalized at all and gets the large own-lag parameter directly from OLS.
+
+For unemployment the problem is closer to dense: many employment, output, housing and financial indicators each carry a little information. In that setting ridge’s habit of keeping everything and shrinking it a little costs much less, which is why ridge beat the AR(1) there.
+
+## Part 3 - **Trees, Forests, and Boosting: Peak Electricity Demand**
+
+### 3.1 - The Data
+
+#### 3.1a - Data stuff
+
+```{r}
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3,          # peak half-hourly demand (GW)
+            Temp = max(Temperature),           # daily max temperature (C)
+            Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE),       # day of the week
+         Lag1 = lag(Peak, 1),                  # yesterday's peak
+         Lag7 = lag(Peak, 7),                  # peak one week ago
+         TempLag1 = lag(Temp, 1)) |>           # yesterday's max temperature
+  filter(!is.na(Lag7)) |>
+  as_tibble()
+
+```
+
+#### 3.1b - Scatter Plot
+
+```{r}
+ggplot(elec, aes(Temp, Peak)) +
+  geom_point(alpha = 0.4) +
+  labs(title = "Daily peak electricity demand vs. maximum temperature, Victoria 2012-2014",
+       x = "Daily maximum temperature (C)", y = "Peak half-hourly demand (GW)") +
+  theme_minimal()
+```
+
+Relationship is U-Shaped (sorta looks like a hockey stick) and is for sure nonlinear. I expect that this relationship is because of behavioral patterns with heating/cooling with AC units. below \~20 degrees heaters are likely used, and above that people start to use their cooling units.
+
+### 3.2 - **Tune Boosting on a Validation Sample**
+
+```{r}
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak, nrounds = rounds, max_depth = depth,
+          learning_rate = eta, nthreads = 1, seed = 422)
+}
+
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+
+xgb_grid <- expand_grid(depth = c(2, 4, 6), eta = c(0.05, 0.3), rounds = c(100, 500))
+xgb_grid$val_rmse <- NA
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, va[features]))^2))
+}
+xgb_grid <- arrange(xgb_grid, val_rmse)
+xgb_grid
+best <- xgb_grid[1, ]
+```
+
+Looks like it tested 12 combinations, with the favored model having a combination of dept = 2, eta = 100, and rounds =100. Looking at the results, the tibble, it looks like the shallower models typically perform better.
+
+### 3.3 - Horse Race
+
+```{r}
+test_dates <- elec$Date[year(elec$Date) == 2014]
+refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
+
+elec_fc <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
+  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
+  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
+  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date, Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
+
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
+              MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+elec_accuracy(elec_fc)
+```
+
+#### 3.3a - Horse Race Interpret
+
+Ranking by RMSE (MAE gives the same order): (1) boosting, (2) quadratic regression in temperature, (3) random forest, (4) linear regression, (5) seasonal random walk.
+
+#### 3.3b - Finding Largest Peak
+
+```{r}
+max(elec$Peak[year(elec$Date) <= 2013])
+elec_fc |> filter(Actual > max(elec$Peak[year(elec$Date) <= 2013]))
+```
+
+The largest peak in 2012–2013 was 8.9 GW. Five days in 2014 went above it, all during the January 2014 heat wave (14–17 January and 28 January). Every one of these days the random forest under forecasts pretty badly, along with boosting. Interestingly the quadratic regression goes the other way and over forecasts.
+
+### 3.4 - Future Engineering
+
+```{r}
+features2 <- c(features, "TempLag1")       # add yesterday's temperature
+
+elec_fc2 <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_quad2 <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + TempLag1 + I(TempLag1^2) +
+                  Lag1 + Lag7, data = train)
+  m_xgb2 <- xgboost(x = train[features2], y = train$Peak, nrounds = best$rounds,
+                    max_depth = best$depth, learning_rate = best$eta,
+                    nthreads = 1, seed = 422)
+  elec_fc2 <- bind_rows(elec_fc2, tibble(
+    Date = test$Date, Actual = test$Peak,
+    quadratic_templag = predict(m_quad2, test),
+    boosting_templag = predict(m_xgb2, test[features2])))
+}
+elec_accuracy(elec_fc2)
+```
+
+Adding yesterday's temp helps the models a little bit but by different amounts. the quadratic regression's rmse drops by about 19%. Boosting improves only about 5%. Interestingly, the over-forecaster from the last question (quadratic) is now the best model.
+
+## Part 4 - Forecasting Recessions at Short and Long Horizons
+
+### 4.1 - The Data
+
+#### 4.1a - Setting up FRED
